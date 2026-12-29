@@ -1,4 +1,4 @@
-import Reorg.Model
+import Reorg.Recovery
 import Reorg.Json
 
 namespace Reorg.Wire
@@ -52,7 +52,8 @@ def live (j : Json) : Read Entry := do
 
 def block (j : Json) : Read Block := do
   return ⟨← quantity (← j.getObjVal? "number"), ← hash32 (← j.getObjVal? "hash"),
-    ← hash32 (← j.getObjVal? "parentHash"), ← arrayOf live (← j.getObjVal? "logs")⟩
+    ← hash32 (← j.getObjVal? "parentHash"), ← arrayOf live (← j.getObjVal? "logs"),
+    ← ((← j.getObj?).get? "transactions").mapM (arrayOf hash32)⟩
 
 def action (j : Json) : Read Action := do
   match (← j.getObj?).toList with
@@ -85,24 +86,75 @@ def location (e : Entry) : Json :=
     ("transactionIndex", toJson e.txIndex), ("address", toJson e.address),
     ("topics", toJson e.topics), ("data", toJson e.data)]
 
-def report (t : Trace) : Json := Id.run do
+inductive Method | recovery | comparison
+
+def choose (t : Trace) (mode : Option Method) : Method :=
+  match mode with
+  | some m => m
+  | none => if recoveryPlan t.blocks t.events then .recovery else .comparison
+
+def check (t : Trace) : Method → Bool
+  | .recovery => checkRecovery t.chainId t.blocks t.events
+  | .comparison => compareIndex t.chainId t.blocks t.events
+
+def Method.name : Method → String
+  | .recovery => "recovery"
+  | .comparison => "comparison"
+
+def report (t : Trace) (m : Method) (ok : Bool) : Json := Id.run do
   let expected := rebuild t.blocks
   let actual := replay t.events
-  let diff := difference expected actual
-  let reason := if !wellFormed t.blocks then "canonical_chain"
-                else if diff.isSome then "log_mismatch" else "ok"
-  return Json.mkObj [("valid", toJson (check t.blocks t.events)), ("reason", toJson reason),
+  let diff := if ok then none else difference expected actual
+  let reason := if ok then "ok"
+                else if !wellFormed t.blocks then "canonical_chain"
+                else if !compatible t.blocks t.events then "event_identity"
+                else if diff.isSome then "log_mismatch" else "recovery_conditions"
+  return Json.mkObj [("valid", toJson ok), ("reason", toJson reason), ("method", toJson m.name),
     ("chainId", toJson t.chainId), ("canonical", toJson expected.length), ("indexed", toJson actual.length),
     ("firstDifference", toJson diff), ("expected", toJson (diff.bind fun i => expected[i]?.map location)),
     ("actual", toJson (diff.bind fun i => actual[i]?.map location))]
 
-/-- Every user-provided string in these literals is restricted to hex by the decoder. -/
-def certificate (t : Trace) : String :=
-  "import Reorg.Model\nopen Reorg\nset_option maxRecDepth 10000\nset_option maxHeartbeats 4000000\n" ++
-  "def blocks : List Block :=\n  " ++ (reprStr t.blocks).replace "\n" "\n  " ++ "\n" ++
-  "def events : List Action :=\n  " ++ (reprStr t.events).replace "\n" "\n  " ++ "\n" ++
-  "theorem accepted : check blocks events = true := by decide +kernel\n" ++
-  "theorem consistent : replay events = rebuild blocks := (sound accepted).2\n" ++
+-- A deterministic grammar of numerals, validated hex strings and fixed
+-- constructors. The independent verifier checks this projection from JSON.
+private def literalList (showItem : α → String) (xs : List α) : String :=
+  "[" ++ String.intercalate ", " (xs.map showItem) ++ "]"
+
+private def literalEntry (e : Entry) : String :=
+  s!"(Entry.mk {e.height} {reprStr e.blockHash} {reprStr e.txHash} {e.txIndex} {e.index} " ++
+    s!"{reprStr e.address} {literalList reprStr e.topics} {reprStr e.data})"
+
+private def literalBlock (b : Block) : String :=
+  let txs := match b.transactions with
+    | some ts => "(some " ++ literalList reprStr ts ++ ")"
+    | none => "none"
+  s!"(Block.mk {b.height} {reprStr b.hash} {reprStr b.parent} {literalList literalEntry b.logs} {txs})"
+
+private def literalAction : Action → String
+  | .added e => s!"(Action.added {literalEntry e})"
+  | .removed e => s!"(Action.removed {literalEntry e})"
+  | .scan es => s!"(Action.scan {literalList literalEntry es})"
+  | .rollback h => s!"(Action.rollback {h})"
+
+private def wireHex (raw : ByteArray) : String := Id.run do
+  let mut out := ""
+  for byte in raw do
+    out := (out.push (byte.toNat / 16).digitChar).push (byte.toNat % 16).digitChar
+  return out
+
+/-- The raw-byte envelope is verified outside Lean. The kernel checks the
+decoded chain label, blocks, log payloads and chronological actions. -/
+def certificate (raw : ByteArray) (t : Trace) (m : Method) : String :=
+  let (test, proof, stages) := match m with
+    | .recovery => ("checkRecovery", "recovery_sound", "Stages blocks events ∧ ")
+    | .comparison => ("compareIndex", "comparison_sound", "")
+  "import Reorg.Recovery\nopen Reorg\nset_option maxRecDepth 10000\nset_option maxHeartbeats 4000000\n" ++
+  "-- json-utf8-hex " ++ wireHex raw ++ "\n" ++
+  s!"def chainId : Nat := {t.chainId}\n" ++
+  "def blocks : List Block := " ++ literalList literalBlock t.blocks ++ "\n" ++
+  "def events : List Action := " ++ literalList literalAction t.events ++ "\n" ++
+  s!"theorem accepted : {test} chainId blocks events = true := by decide +kernel\n" ++
+  s!"theorem consistent : recordingValid chainId blocks events = true ∧ {stages}replay events = rebuild blocks :=\n" ++
+  s!"  {proof} accepted\n" ++
   "#print axioms consistent\n"
 
 end Reorg.Wire

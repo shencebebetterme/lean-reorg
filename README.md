@@ -2,63 +2,84 @@
 
 [简体中文](README.zh-CN.md) · [Lean Portfolio](https://github.com/shencebebetterme/lean-portfolio) · [Apache-2.0](LICENSE)
 
-A transaction emits a log in block 3. A fork replaces the block, and the same transaction lands in block 4. A delayed removal for block 3 then arrives. Deleting by transaction hash loses a valid log. [Replay this Ganache recording](examples/fork-replay.json) and compare the resulting **ordered log index** with a full rebuild from a supplied canonical window.
+A transaction emits a log in block 3. A fork replaces that block, and the same transaction lands in block 4. A delayed removal for block 3 then arrives. Deleting by transaction hash would erase the new log. Replay the [original branch](examples/before-revert.json) and the [Ganache fork](examples/fork-replay.json) to check recovery of the **ordered log index** against a supplied canonical window.
 
 ## Offline check
 
-Elan installs Lean 4.35.0 from [lean-toolchain](lean-toolchain). After installation, the default suite needs only Lean, Python 3.10+, Bash and ordinary Unix tools.
+Use Elan with [Lean 4.35.0](lean-toolchain) and Python 3.10+ with its standard library. The test script also needs Bash.
 
 ```sh
 lake build
-.lake/build/bin/reorg examples/fork-replay.json
+.lake/build/bin/reorg --require-recovery examples/fork-replay.json
+.lake/build/bin/reorg --compare examples/before-revert.json
 ./scripts/check.sh
 .lake/build/bin/reorg examples/missing-backfill.json  # expected exit 1
 ```
 
-The good replay retains three logs. The [truncated scan](examples/missing-backfill.json) retains two. The checker reports `reason=log_mismatch`, `firstDifference=2` (zero-based), an expected block 5 entry and no actual entry. A broken header chain or inconsistent canonical ordering gives `canonical_chain`. Diagnostics use decimal numbers.
+The recovered index contains three entries. The [truncated scan](examples/missing-backfill.json) leaves two. The checker reports `reason=log_mismatch`, `firstDifference=2` (zero-based), an expected entry in block 5 and no actual entry. Diagnostics use decimal numbers.
 
-| Exit | Meaning |
+| Mode | Meaning of a successful check |
 | --- | --- |
-| 0 | Well-formed window and exact final equality |
-| 1 | Inconsistent canonical window or different index |
-| 2 | Bad input, usage or I/O error |
+| `--require-recovery` | `method=recovery` proves the retained prefix, complete backfill and stability after every prefix of late deliveries. |
+| `--compare` | `method=comparison` directly compares the final replay with a full rebuild for any delivery schedule. |
+| Default | Use the recovery proof when its structural checks pass. Otherwise use comparison. Read `method` to distinguish them. |
 
-With no arguments the executable reads one JSON document per line, prints one JSON result per line and exits with the maximum code. Use a fresh certificate path. A successful single-file check emits normalized Lean literals and proofs.
+Both paths validate the window and entry identities. A schedule with just one scan of the full window can pass comparison and fail strict recovery with `recovery_conditions`. Use the strict flag in CI when an outage recovery proof is required.
+
+| Exit | Checker result |
+| --- | --- |
+| 0 | Accepted by the selected method |
+| 1 | Broken chain (`canonical_chain`), contradictory event (`event_identity`), index mismatch or missing recovery premises |
+| 2 | Input format, usage or I/O error |
+
+Without a file, read one JSON document per line and return the maximum exit code. A successful single-file run can write a certificate to a fresh path.
+
+## Bind a certificate to the original bytes
 
 ```sh
-dir=$(mktemp -d)
-.lake/build/bin/reorg --certificate "$dir/Fork.lean" examples/fork-replay.json
-lake env lean "$dir/Fork.lean"
+d=$(mktemp -d)
+.lake/build/bin/reorg --require-recovery --certificate "$d/Fork.lean" examples/fork-replay.json
+python3 scripts/verify.py --require-recovery examples/fork-replay.json "$d/Fork.lean"
 ```
 
-The kernel reduces `check` using `decide +kernel`, then derives `consistent` from `sound`. The certificate covers the decoded block list and actions. The parser, file provenance, chain ID label and correspondence to raw JSON remain external. The suite also changes the rollback height in a generated certificate and requires Lean to reject it.
+Use the same mode for generation and verification. [verify.py](scripts/verify.py) snapshots the original bytes, regenerates the certificate with the CLI, and independently parses the JSON in Python to reconstruct a fixed Lean template. It compares all bytes, including a hex copy of the raw input. Adding one newline, changing a chain label or appending Lean code fails with `certificate_mismatch` and exit 1. The script only sends its own reconstruction in a private directory to Lean. Avoid running supplied Lean files directly.
+
+The kernel checks `accepted` via `decide +kernel` over the decoded chain ID, blocks and actions. The verifier checks the axiom list of `consistent` against `propext`, `Classical.choice` and `Quot.sound`. Success returns 0, mismatches and failed proofs return 1, and malformed input, usage or I/O errors return 2. [Certificate tests](tests/certificates.py) include a controlled change to the rollback height that fails kernel reduction independently of the byte checks.
+
+## What recovery proves
+
+[Recovery.lean](Reorg/Recovery.lean) splits at the last rollback and identifies the longest preceding run confined to that height or above. The cutoff must occur in the canonical window, including when the replacement block is empty. The checker validates the following local facts.
+
+1. Replay before that run covers the retained prefix in strict height and log-index order. Intervening additions, removals, scans and rewinds cannot edit the prefix.
+2. The next action after rollback is one scan covering the canonical suffix in strict order. Coverage checks membership both ways and the canonical rebuild must have no duplicates.
+3. Each later action adds or scans already-known entries or removes an absent entry. A late removal on the old branch qualifies even when the transaction hash appears on the new branch.
+
+`recovery_sound` uses [recovery_after_outage](Reorg/Model.lean) and the late-delivery invariant to derive `Stages` and final equality. The strict predicate never tests the final replay against the answer. `Stages` exposes the retained index after rewind, exact suffix and equality immediately after backfill and after any number of late actions. The comparison certificate uses `comparison_sound` and makes only a final-state claim.
 
 ## Recording contract
 
-[Wire.lean](Reorg/Wire.lean) consumes a local wrapper around **Ethereum JSON-RPC result objects**. See the [complete example](examples/fork-replay.json). Use one chain and one log filter throughout.
+[Wire.lean](Reorg/Wire.lean) reads a local wrapper around Ethereum JSON-RPC results. Use one chain and one filter throughout.
 
-* `chainId` is a nonzero hex quantity. `blocks` is a nonempty consecutive window including empty blocks, each with `number`, `hash`, `parentHash` from `eth_getBlockByNumber` and `logs` from `eth_getLogs`. The checker checks links, distinct hashes, block tags, strictly increasing log indices and nondecreasing transaction indices.
-* A log has `blockNumber`, `blockHash`, `transactionHash`, `transactionIndex`, `logIndex`, `address`, `topics`, `data` and a Boolean `removed`. Quantities use minimal 0x hex up to 256 bits. Byte strings normalize to lowercase. Hashes and topics are 32 bytes, addresses are 20 bytes. Pending logs are unsupported. Additional block/log fields are ignored.
-* `events` is a chronological array. Each object has one key. `{"log": ...}` adds or removes a **full entry** according to its flag. An identical add or a removal of an absent entry does nothing. `{"rollback":"0x3"}` drops every entry at height 3 or later. `{"scan":[...]}` applies an ordered array of live logs, skipping exact duplicates. Removed entries are forbidden in scans and canonical data.
-* The index starts empty. New entries append in delivery order. A gap before newer entries can require rewinding and replaying the suffix in order. The verdict concerns the final state. Temporary inconsistencies that later disappear are allowed.
+* `chainId` is a nonzero hex quantity. `blocks` is a nonempty consecutive window including empty blocks, with `number`, `hash`, `parentHash` from `eth_getBlockByNumber` and `logs` from `eth_getLogs`. Links, distinct hashes, block tags, increasing log indices and nondecreasing transaction indices are checked. When present, `transactions` must be an array of hashes as returned with the second RPC argument set to false. Each log must reference the matching transaction slot. Without this array only observed log slots are checked. A known transaction cannot occupy two canonical blocks.
+* A log carries `blockNumber`, `blockHash`, `transactionHash`, `transactionIndex`, `logIndex`, `address`, `topics`, `data` and a Boolean `removed`. Quantities use minimal 0x hex up to 256 bits. Byte strings normalize to lowercase. Hashes and topics are 32 bytes, addresses are 20 bytes. Pending logs are unsupported. Additional block/log fields remain in the byte envelope and have no modeled semantics.
+* `events` is chronological. Each object has one key. `{"log": ...}` adds or removes a **full entry** according to its flag. Duplicate adds and absent removals do nothing. `{"rollback":"0x3"}` drops all entries at height 3 or later. `{"scan":[...]}` appends live entries in order, skipping exact duplicates. Canonical data and scans forbid removed logs. The index starts empty.
+* Even discarded deliveries must agree on the height for each block hash, transaction slot identities and the complete payload at each block hash and log index. A delivery for a known canonical block must appear in its supplied logs. See `event_slot_unique`, `canonical_delivery` and `transaction_slot` in [Model.lean](Reorg/Model.lean).
 
-## Proof and evidence
+## Evidence and limits
 
-[Model.lean](Reorg/Model.lean) proves duplicate add/remove idempotence, preservation of a re-mined entry under removal on a different branch, and prefix preservation under arbitrary deliveries confined to the fork region. In `recovery_after_outage`, assume a correct saved prefix below the cutoff, later actions confined to the suffix, and a duplicate-free canonical rebuild. Rolling back and scanning the complete canonical suffix in order yields exactly the full rebuild, even after another scan of any already-known entries. The theorem quantifies over histories and both branch lengths. For other schedules the executable compares the full lists directly.
-
-The supplied canonical headers, filter completeness, honest payloads and common chain are trusted. No consensus, finality, block hashing, receipt inclusion, payment authorization or live RPC availability is proved. This list model suits bounded offline traces. Large inputs may exceed kernel reduction limits.
-
-**L5 for the recorded-window profile.** The CLI and kernel certificate build on a local EVM replay and [246 differential delivery schedules](tests/replay.py) against a Python dictionary model. To reproduce the optional client run with Node 24 and npm, install the pinned Ganache dev dependency. It runs in-process without a public endpoint. Node may print a µWS fallback warning.
+**L5 for the recorded-window profile.** The offline [differential suite](tests/replay.py) compares 446 schedules against a Python insertion-ordered dictionary, simulates deletion by transaction hash and rejects contradictory identities even when rollback hides the conflict. For a fresh run of the local EVM, use Node 24 and npm.
 
 ```sh
 npm ci --ignore-scripts --no-audit
-node scripts/capture.mjs | cmp - examples/fork-replay.json
+./scripts/check-ganache.sh
 ```
 
-[Capture](scripts/capture.mjs) deploys a local LOG0 emitter, saves a snapshot, mines two transactions, reverts, mines an empty block, re-mines one transaction and emits a different final log. Receipts, block fields and range scans come from Ganache. The removal flags, outage, delivery order and rollback event are injected. The simulated chain uses ID 8453 for fixture compatibility.
+[Capture](scripts/capture.mjs) deploys a LOG0 emitter, saves a snapshot, mines two transactions, reverts, mines an empty block, re-mines one transaction and emits a different final log. On each branch it checks full block results and their transaction slots against receipts, individual log queries and a range scan. The script byte-compares all three recordings. Removal flags, outage, delivery order and rollback are injected. The simulated chain uses ID 8453 for fixture compatibility. Ganache may warn about falling back to its JavaScript implementation.
+
+The caller trusts canonical selection, filter completeness, the shared chain and honest RPC payloads. The independent JSON decoders and byte comparison sit outside the kernel. No proof of consensus, receipt inclusion, block hashing, finality, old-branch ancestry, payment authorization or live service availability is supplied. Pairwise checks and kernel reduction target bounded offline windows.
 
 ## Wallet and payment example
 
-Build [lean-wallet-calls](https://github.com/shencebebetterme/lean-wallet-calls) and [lean-agent-payments](https://github.com/shencebebetterme/lean-agent-payments) in sibling directories with `lake build`. Run `python3 scripts/bridge.py`. It places each inclusion into synthetic wallet and x402 records. Both yield `walletConfirmed=true` and `canDeliver=true`. Comparing the full log with the checked window gives `canonicalLog=false` for the old branch and `true` for the replacement. This demonstrates separate evidence requirements. No funds move.
+Build [lean-wallet-calls](https://github.com/shencebebetterme/lean-wallet-calls) and [lean-agent-payments](https://github.com/shencebebetterme/lean-agent-payments) in sibling directories with `lake build`. Run `python3 scripts/bridge.py` to check both branches and insert each inclusion into synthetic wallet and x402 records. Both yield `walletConfirmed=true` and `canDeliver=true`. Comparing the full log against the recovered window gives `canonicalLog=false` for the old inclusion and `true` for the replacement. No funds move.
 
 The bounded JSON parser and hex helpers adapt Apache-2.0 code from [lean-wallet-calls](https://github.com/shencebebetterme/lean-wallet-calls/tree/5921a26eb3374214fce9998dd92a405fdb7ea1fa/Wallet).

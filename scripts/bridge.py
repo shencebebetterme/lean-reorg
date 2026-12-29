@@ -17,9 +17,13 @@ def run(repo, exe, obj):
 def main():
     trace = json.loads((ROOT / "examples/fork-replay.json").read_text())
     report = run(ROOT, "reorg", trace)
-    assert report["valid"]
+    assert report["valid"] and report["method"] == "recovery"
+    previous = json.loads((ROOT / "examples/before-revert.json").read_text())
+    assert run(ROOT, "reorg", previous)["valid"]
+    assert previous["chainId"] == trace["chainId"] and previous["blocks"][0] == trace["blocks"][0]
     logs = [e for b in trace["blocks"] for e in b["logs"]]
     old = trace["events"][2]["log"]
+    assert old in previous["blocks"][1]["logs"]
     new, = [e for e in logs if e["transactionHash"] == old["transactionHash"]]
     outcomes = []
     for entry in (old, new):

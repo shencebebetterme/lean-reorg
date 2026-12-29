@@ -19,6 +19,7 @@ structure Block where
   hash : String
   parent : String
   logs : List Entry
+  transactions : Option (List String) := none
   deriving Repr
 
 abbrev Index := List Entry
@@ -162,19 +163,82 @@ theorem recovery_after_outage (saved during : List Action) (first : Nat)
 def ordered (es : Index) : Bool :=
   es.zip es.tail |>.all fun (x,y) => x.index < y.index && x.txIndex ≤ y.txIndex
 
+-- Distinct branches can contain the same transaction. Within one block
+-- the tx slot and hash determine one another, and each log slot has exactly
+-- one payload irrespective of notification order or the removed flag.
+def sameBlock (x y : Entry) : Bool :=
+  x.height == y.height && ((x.txIndex == y.txIndex) == (x.txHash == y.txHash)) &&
+  if x.index == y.index then decide (x = y)
+  else if x.index < y.index then x.txIndex ≤ y.txIndex else y.txIndex ≤ x.txIndex
+
+def Block.txHashes (b : Block) : List String :=
+  b.transactions.getD ((b.logs.map Entry.txHash).eraseDups)
+
+def Block.valid (b : Block) : Bool :=
+  ordered b.logs && b.logs.all fun e =>
+    e.height == b.height && e.blockHash == b.hash &&
+    (b.logs.all (sameBlock e)) &&
+    (match b.transactions with
+    | none => true
+    | some ts => ts[e.txIndex]? == some e.txHash)
+
 def wellFormed (blocks : List Block) : Bool :=
   !blocks.isEmpty &&
   !(blocks.map Block.hash).contains ((blocks.head?.map Block.parent).getD "") &&
   (blocks.map Block.hash).eraseDups.length == blocks.length &&
   (blocks.zip blocks.tail).all (fun (x,y) => x.height + 1 == y.height && x.hash == y.parent) &&
-  blocks.all (fun b => ordered b.logs && b.logs.all fun e =>
-    e.height == b.height && e.blockHash == b.hash)
+  blocks.all Block.valid &&
+  decide (blocks.flatMap Block.txHashes).Nodup
 
-def check (blocks : List Block) (events : List Action) : Bool :=
-  wellFormed blocks && decide (replay events = rebuild blocks)
+def Action.entries : Action → Index
+  | .added e | .removed e => [e]
+  | .scan es => es
+  | .rollback _ => []
 
-theorem sound {blocks : List Block} {events : List Action} (h : check blocks events = true) :
-    wellFormed blocks = true ∧ replay events = rebuild blocks := by
-  simpa [check] using h
+/-- Even a subsequently discarded event must agree with the other observations
+of its block. A canonical block's logs are complete for the recorded filter. -/
+def compatible (blocks : List Block) (events : List Action) : Bool :=
+  let entries := events.flatMap Action.entries
+  entries.all fun x =>
+    (blocks.all fun b => (x.blockHash != b.hash || decide (x ∈ b.logs)) &&
+      (x.blockHash != b.parent || x.height + 1 == b.height)) &&
+    entries.all fun y => x.blockHash != y.blockHash || sameBlock x y
+
+/-- Any two observations of one mined log slot agree on every decoded
+field, even when separated by a rollback. -/
+theorem event_slot_unique {blocks : List Block} {events : List Action}
+    (h : compatible blocks events = true) {x y : Entry}
+    (hx : x ∈ events.flatMap Action.entries) (hy : y ∈ events.flatMap Action.entries)
+    (hb : x.blockHash = y.blockHash) (hi : x.index = y.index) : x = y := by
+  have hxy := List.all_eq_true.mp (Bool.and_eq_true_iff.mp (List.all_eq_true.mp h _ hx)).2 _ hy
+  simp [hb, sameBlock, hi] at hxy
+  exact hxy.2
+
+theorem canonical_delivery {blocks : List Block} {events : List Action}
+    (h : compatible blocks events = true) {b : Block} {e : Entry}
+    (hb : b ∈ blocks) (he : e ∈ events.flatMap Action.entries)
+    (hash : e.blockHash = b.hash) : e ∈ b.logs := by
+  have he' := List.all_eq_true.mp (Bool.and_eq_true_iff.mp (List.all_eq_true.mp h _ he)).1 _ hb
+  simpa [hash] using (Bool.and_eq_true_iff.mp he').1
+
+theorem transaction_slot {blocks : List Block} (h : wellFormed blocks = true)
+    {b : Block} {e : Entry} {ts : List String} (hb : b ∈ blocks) (he : e ∈ b.logs)
+    (ht : b.transactions = some ts) : ts[e.txIndex]? = some e.txHash := by
+  have hv := List.all_eq_true.mp (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp h).1).2 _ hb
+  have tx := List.all_eq_true.mp (Bool.and_eq_true_iff.mp hv).2 _ he
+  simpa [ht] using (Bool.and_eq_true_iff.mp tx).2
+
+def recordingValid (chainId : Nat) (blocks : List Block) (events : List Action) : Bool :=
+  chainId != 0 && wellFormed blocks && compatible blocks events
+
+/-- Explicit fallback for arbitrary schedules. No inference about how the
+checkpoint was restored is made by this finite comparison. -/
+def compareIndex (chainId : Nat) (blocks : List Block) (events : List Action) : Bool :=
+  recordingValid chainId blocks events && decide (replay events = rebuild blocks)
+
+theorem comparison_sound {chainId : Nat} {blocks : List Block} {events : List Action}
+    (h : compareIndex chainId blocks events = true) :
+    recordingValid chainId blocks events = true ∧ replay events = rebuild blocks := by
+  simpa [compareIndex] using h
 
 end Reorg
