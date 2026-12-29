@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · [LeanFactory](https://github.com/shencebebetterme/LeanFactory) · [Apache-2.0](LICENSE)
 
-Verify how an Ethereum indexer handles added, removed and repeated logs across forks and reconnects. Lean proves that recovery produces the same ordered index as a full rebuild given a trusted canonical window, a retained prefix and a complete ordered backfill.
+Verify how an Ethereum indexer handles added, removed and repeated logs across forks and reconnects. Lean proves that recovery produces the same ordered index as a full rebuild given a trusted canonical window, a retained prefix and a complete ordered backfill. With complete transaction receipts, the [range checker](#check-a-range-against-transaction-receipts) derives backfill completeness for a chosen filter.
 
 [Replay a proof](https://github.com/shencebebetterme/LeanFactory/blob/main/PROJECTS.md#lean-reorg)
 
@@ -83,6 +83,59 @@ npm ci --ignore-scripts --no-audit
 [Capture](scripts/capture.mjs) deploys a LOG0 emitter, saves a snapshot, mines two transactions, reverts, mines an empty block, re-mines one transaction and emits a different final log. On each branch it checks full block results and their transaction slots against receipts, individual log queries and a range scan. The script byte-compares all three recordings. Removal flags, outage, delivery order and rollback are injected. The simulated chain uses ID 8453 for fixture compatibility. Ganache may warn about falling back to its JavaScript implementation.
 
 The caller trusts canonical selection, filter completeness, the shared chain and honest RPC payloads. The independent JSON decoders and byte comparison sit outside the kernel. No proof of consensus, receipt inclusion, block hashing, finality, old-branch ancestry, payment authorization or live service availability is supplied. Pairwise checks and kernel reduction target bounded offline windows.
+
+## Check a range against transaction receipts
+
+**Bounded L5 for the receipt window.** A scan can have the right length and still be wrong. In the [local Ganache 7.9.2 capture](examples/receipt-collision.json), two transactions each emitted three logs in block 5. The second receipt reported indices 0, 1, 2. `eth_getLogs` returned 3, 4, 5 for those same payloads. This profile requires block-global indices before filtering. It rejects the collision at position 3 and preserves both RPC responses.
+
+```sh
+lake build
+d=$(mktemp -d)
+python3 -S scripts/receipts.py examples/receipt-window.json --write "$d/Window.lean"
+python3 -S scripts/receipts.py examples/receipt-window.json --verify "$d/Window.lean"
+python3 -S scripts/receipts.py examples/receipt-narrow.json
+python3 -S scripts/receipts.py examples/receipt-collision.json --write "$d/Fault.lean"  # exit 1
+python3 -S scripts/receipts.py examples/receipt-collision.json --verify "$d/Fault.lean"  # exit 1
+```
+
+| Recording | Receipt logs | Selected / returned | Outcome |
+| --- | ---: | ---: | --- |
+| [Blocks 4–7](examples/receipt-window.json) | 9 | 4 / 4 | Accepted. Includes an empty block, a re-inclusion and a reverted transaction. |
+| [Blocks 6–7](examples/receipt-narrow.json) | 6 | 1 / 1 | Accepted with a different address and positional filter. |
+| [Index collision](examples/receipt-collision.json) | 6 | 6 / 6 | `receipt_log_index` on unmodified RPC observations |
+| [Old fork](examples/receipt-stale.json) | 9 | 4 / 4 | `foreign_log` at position 0. The first transaction hash still agrees. |
+| [Short query](examples/receipt-omission.json) | 9 | 4 / 2 | `missing_log` at position 2 in block 7 |
+
+[The CLI](scripts/receipts.py) reports JSON. Exit 0 means agreement and 1 means a domain failure, including a verified negative certificate. Both `--write` and `--verify` rerun Lean with `--trust=0`. Exit 2 covers malformed or unsupported input, I/O and verification errors. A stale pairing or edited proof reports `certificate mismatch`. Use a fresh output path. Two decoders must agree on the typed record. The issuer binds the original UTF-8 bytes by SHA-256. The verifier compares every byte of its own reconstruction before passing only that reconstruction to Lean.
+
+### What the receipt certificate proves
+
+[The checker](Reorg/ReceiptModel.lean) validates the inclusive range and parent links, transaction and receipt slots in both directions, successful origins of all logs and dense indices across each block. It then checks that each scan entry occurs in a receipt and meets the filter, that the scan is strictly ordered and that its length equals the sum of the per-receipt match counts.
+
+[The soundness proof](Reorg/Receipts.lean) derives exact ordered equality with a filtered receipt rebuild. Any missing match would enlarge a duplicate-free subset beyond the size of that rebuild. Starting from **any** prior index, rollback and scan yield its retained prefix followed by the rebuilt range. This also holds through every prefix of stable late deliveries after intervening actions confined to the fork. The query should extend to the intended tip because rollback discards everything at or above the starting height.
+
+The converse, `audit_complete`, lets the kernel refute the same specification on a failed check. [Tests](tests/receipt_certificates.py) also remove just the reverted transaction’s empty receipt. The scan and rebuilt index remain identical, yet complete slot coverage becomes impossible.
+
+### Recording and replay boundaries
+
+[The decoder](Reorg/ReceiptWire.lean) requires exactly the projected fields in the examples. Use a nonzero `chainId` and one chain throughout.
+
+* `query` has numeric hex `fromBlock` and `toBlock`, an optional `address` or list of alternatives, and up to four optional `topics` positions. Each position takes a topic, a list of alternatives or `null` for any **present** topic. Allow 1–8 choices per list. Unspecified trailing positions are unrestricted.
+* `blocks` includes every height. Keep `number`, `hash`, `parentHash` and the full `transactions` hash array from `eth_getBlockByNumber`. Attach the ordered `receipts` from `eth_getTransactionReceipt`, keeping `blockNumber`, `blockHash`, `transactionHash`, `transactionIndex`, `status` (0x0 or 0x1) and `logs`. A reverted receipt has no logs.
+* `observed` is the filtered `eth_getLogs` response. Both log sources use the nine fields above with `removed: false`. Bounds are 128 KiB of JSON, 16 blocks, 32 transactions, 32 receipts, 32 logs per source and 256 data bytes per log. Pending logs, block tags and hash-only queries are unsupported.
+
+Trust the intended query, the chosen canonical headers and their full transaction arrays, the authenticity and completeness of receipt payloads, and external decoding and byte binding. Scan completeness is derived relative to those inputs. A provider could suppress the same trailing log from both sources. This proof does not authenticate receipt roots, execute EVM code, establish consensus or finality, or validate the prefix below the query.
+
+To reproduce all five files with Node 24.15.0, run the [local capture](scripts/capture-receipts.mjs) into a new directory. The stale and short cases intentionally pair replacement-branch receipts with actual old-branch or shorter scans. The collision comes from one unmodified block. No public endpoint or credentials are used.
+
+```sh
+npm ci --ignore-scripts --no-audit --no-fund
+d=$(mktemp -d)
+node scripts/capture-receipts.mjs "$d/windows"
+python3 -S tests/receipt_windows.py --ganache
+```
+
+The [differential test](tests/receipt_windows.py) checks the five files byte for byte and compares 550 live queries against a Python receipt filter and the Lean executable. The offline suite uses the same 550 filters on stored receipts and rejects 864 single-log omissions, 39 other domain faults and 41 malformed windows.
 
 ## Wallet and payment example
 

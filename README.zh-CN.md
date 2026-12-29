@@ -2,7 +2,7 @@
 
 [English](README.md) · [LeanFactory](https://github.com/shencebebetterme/LeanFactory/blob/main/README.zh-CN.md) · [Apache-2.0](LICENSE)
 
-核验以太坊索引器在分叉和断线恢复时如何处理新增、移除和重复日志。给定可信规范链窗口、保留前缀和完整有序的补扫记录，Lean 证明增量恢复得到的有序索引与全量重建一致。
+核验以太坊索引器在分叉和断线恢复时如何处理新增、移除和重复日志。给定可信规范链窗口、保留前缀和完整有序的补扫记录，Lean 证明增量恢复得到的有序索引与全量重建一致。给定完整交易收据，[区间检查器](#用交易收据核验区间扫描)还可证明指定过滤条件下的补扫完整性。
 
 [复验命令与证明](https://github.com/shencebebetterme/LeanFactory/blob/main/PROJECTS.md#lean-reorg)
 
@@ -83,6 +83,59 @@ npm ci --ignore-scripts --no-audit
 [采集脚本](scripts/capture.mjs) 部署 LOG0 合约，保存快照，打包两笔交易，再回退快照、挖出空块、重新打包其中一笔交易并写入不同的末条日志。在各分支仍有效时，脚本用收据、单块日志和区间查询交叉检查完整区块返回值与交易槽位。测试逐字节核对三份采集记录。移除标记、断线、投递次序和回滚由脚本注入。为兼容相邻项目样例，模拟链 ID 设为 8453。Ganache 可能提示回退到 JavaScript 实现。
 
 信任规范链选择、过滤结果完整性、同链假设和 RPC 载荷真实性。两种 JSON 解析器及字节比对位于内核之外。未证明共识、收据包含关系、区块哈希计算、最终性、旧分支祖先关系、支付授权或在线服务可用性。成对检查和内核归约适合有限离线区间。
+
+## 用交易收据核验区间扫描
+
+**在收据窗口模型下达到 L5。** 条数相同的两份结果也会产生冲突。[本地 Ganache 7.9.2 实测](examples/receipt-collision.json)中，第 5 块有两笔交易，各产生三条日志。第二笔收据给出的序号是 0、1、2，`eth_getLogs` 对同样三条日志返回 3、4、5。此模型要求过滤前的序号在整块内连续，因此在位置 3 拒绝，保留两份原始 RPC 结果。
+
+```sh
+lake build
+d=$(mktemp -d)
+python3 -S scripts/receipts.py examples/receipt-window.json --write "$d/Window.lean"
+python3 -S scripts/receipts.py examples/receipt-window.json --verify "$d/Window.lean"
+python3 -S scripts/receipts.py examples/receipt-narrow.json
+python3 -S scripts/receipts.py examples/receipt-collision.json --write "$d/Fault.lean"  # 退出 1
+python3 -S scripts/receipts.py examples/receipt-collision.json --verify "$d/Fault.lean"  # 退出 1
+```
+
+| 记录 | 收据日志数 | 命中数 / 返回数 | 结果 |
+| --- | ---: | ---: | --- |
+| [第 4–7 块](examples/receipt-window.json) | 9 | 4 / 4 | 通过，含空块、重新入块以及执行回退的交易 |
+| [第 6–7 块](examples/receipt-narrow.json) | 6 | 1 / 1 | 通过，地址和按位置匹配的主题条件均不同 |
+| [序号冲突](examples/receipt-collision.json) | 6 | 6 / 6 | 原样保留 RPC 观测，检出 `receipt_log_index` |
+| [旧分支](examples/receipt-stale.json) | 9 | 4 / 4 | 首笔交易哈希相同，位置 0 仍报 `foreign_log` |
+| [提前结束](examples/receipt-omission.json) | 9 | 4 / 2 | 位置 2 漏掉第 7 块的日志，报 `missing_log` |
+
+[命令行工具](scripts/receipts.py)输出 JSON。退出 0 表示一致，退出 1 表示业务校验失败。正确复验一份反例证书也退出 1。`--write` 和 `--verify` 都用 `--trust=0` 重跑 Lean。格式不支持、读写错误和验证错误退出 2，证书错配或源码改动报 `certificate mismatch`。生成时请使用新路径。两套解析器必须得到同一个类型化记录，证书另用 SHA-256 绑定原始 UTF-8 字节。验证器先逐字节比对证书，只把自己重新构造的证明交给 Lean。
+
+### 收据证书证明的性质
+
+[检查器](Reorg/ReceiptModel.lean)核对闭区间和父子链接，双向检查交易与收据槽位。每条日志必须来自执行成功的收据，过滤前的日志序号须在整块内连续。还要逐条核对扫描结果来自收据、满足过滤条件，并检查结果严格有序、长度等于逐笔收据命中数之和。
+
+[可靠性证明](Reorg/Receipts.lean)由这些条件推出有序扫描恰好等于过滤后的收据全量重建。如果仍有遗漏，把漏项加入无重复的扫描结果就会得到一个比全集还大的子集。对**任意**回滚前索引，回滚再扫描的结果都等于保留前缀加重建区间。中途的操作只涉及分叉区间时，结论在收到任意多条满足稳定条件的迟到通知后仍成立。回滚会清除起始高度及以上全部日志，因此扫描应覆盖到目标链尖。
+
+反向定理 `audit_complete` 让内核能在检查失败时否定同一份规范。[测试](tests/receipt_certificates.py)还只删除了一笔执行回退交易的无日志收据。扫描和重建索引均不变，但交易槽位已无法完整覆盖。
+
+### 记录和复验边界
+
+[解析器](Reorg/ReceiptWire.lean)只接收样例列出的投影字段。使用非零 `chainId`，所有记录来自同一条链。
+
+* `query` 的 `fromBlock` 和 `toBlock` 是十六进制高度。`address` 可省略、写单个地址或候选数组。`topics` 可省略，最多指定四个位置。每个位置可写一个主题、候选数组或 `null`。`null` 要求这个位置**确实存在**，不限制其值。每个候选数组含 1–8 项，未指定的尾部主题不受限制。
+* `blocks` 包含每个高度，保留 `eth_getBlockByNumber` 的 `number`、`hash`、`parentHash` 和完整交易哈希数组 `transactions`。按交易顺序附上 `eth_getTransactionReceipt` 的结果 `receipts`，保留 `blockNumber`、`blockHash`、`transactionHash`、`transactionIndex`、`status`（0x0 或 0x1）和 `logs`。执行回退的收据不得含日志。
+* `observed` 是按条件查询得到的 `eth_getLogs` 结果。两处日志都使用上文的九个字段，且 `removed: false`。上限为 128 KiB JSON、16 块、32 笔交易、32 份收据、每种来源 32 条日志和每条日志 256 字节数据。不支持待入链日志、区块标签或仅按哈希查询。
+
+信任查询意图、选定的规范区块头和完整交易数组、收据载荷的真实性与完整性，以及内核外的解析和字节绑定。扫描完整性由上述输入推出。如果来源同时从收据和扫描中删去同一条末尾日志，检查可能通过。未核验收据根、执行 EVM、证明共识或最终性，也未证明起始高度以下的前缀正确。
+
+用 Node 24.15.0 将[本地采集结果](scripts/capture-receipts.mjs)写入新目录，即可复现五份文件。旧分支和提前结束两个案例刻意把新分支收据与旧分支或较短区间的真实扫描配对。序号冲突来自同一块的原始观测。全程不访问公共链，不使用凭据。
+
+```sh
+npm ci --ignore-scripts --no-audit --no-fund
+d=$(mktemp -d)
+node scripts/capture-receipts.mjs "$d/windows"
+python3 -S tests/receipt_windows.py --ganache
+```
+
+[差分测试](tests/receipt_windows.py)逐字节核对五份文件，并把 550 次实时查询与独立的 Python 收据过滤器和 Lean 可执行程序对照。离线套件在已保存的收据上核对同样的 550 组条件，并拒绝 864 个单条漏扫案例、39 个其他业务反例和 41 份格式错误的记录。
 
 ## 钱包与支付联跑
 

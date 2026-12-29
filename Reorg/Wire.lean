@@ -116,10 +116,10 @@ def report (t : Trace) (m : Method) (ok : Bool) : Json := Id.run do
 
 -- A deterministic grammar of numerals, validated hex strings and fixed
 -- constructors. The independent verifier checks this projection from JSON.
-private def literalList (showItem : α → String) (xs : List α) : String :=
+def literalList (showItem : α → String) (xs : List α) : String :=
   "[" ++ String.intercalate ", " (xs.map showItem) ++ "]"
 
-private def literalEntry (e : Entry) : String :=
+def literalEntry (e : Entry) : String :=
   s!"(Entry.mk {e.height} {reprStr e.blockHash} {reprStr e.txHash} {e.txIndex} {e.index} " ++
     s!"{reprStr e.address} {literalList reprStr e.topics} {reprStr e.data})"
 

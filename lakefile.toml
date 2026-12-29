@@ -1,6 +1,6 @@
 name = "lean-reorg"
 version = "0.1.0"
-defaultTargets = ["Reorg", "reorg"]
+defaultTargets = ["Reorg", "reorg", "receipt-check"]
 
 [leanOptions]
 warningAsError = true
@@ -11,3 +11,7 @@ name = "Reorg"
 [[lean_exe]]
 name = "reorg"
 root = "Main"
+
+[[lean_exe]]
+name = "receipt-check"
+root = "ReceiptMain"
