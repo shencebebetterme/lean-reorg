@@ -1,8 +1,10 @@
 # Lean Reorg
 
-[简体中文](README.zh-CN.md) · [Lean Portfolio](https://github.com/shencebebetterme/lean-portfolio) · [Apache-2.0](LICENSE)
+[简体中文](README.zh-CN.md) · [LeanFactory](https://github.com/shencebebetterme/LeanFactory) · [Apache-2.0](LICENSE)
 
-A transaction emits a log in block 3. A fork replaces that block, and the same transaction lands in block 4. A delayed removal for block 3 then arrives. Deleting by transaction hash would erase the new log. Replay the [original branch](examples/before-revert.json) and the [Ganache fork](examples/fork-replay.json) to check recovery of the **ordered log index** against a supplied canonical window.
+Verify how an Ethereum indexer handles added, removed and repeated logs across forks and reconnects. Lean proves that recovery produces the same ordered index as a full rebuild given a trusted canonical window, a retained prefix and a complete ordered backfill.
+
+[Replay a proof](https://github.com/shencebebetterme/LeanFactory/blob/main/PROJECTS.md#lean-reorg)
 
 ## Offline check
 
@@ -55,6 +57,10 @@ The kernel checks `accepted` via `decide +kernel` over the decoded chain ID, blo
 3. Each later action adds or scans already-known entries or removes an absent entry. A late removal on the old branch qualifies even when the transaction hash appears on the new branch.
 
 `recovery_sound` uses [recovery_after_outage](Reorg/Model.lean) and the late-delivery invariant to derive `Stages` and final equality. The strict predicate never tests the final replay against the answer. `Stages` exposes the retained index after rewind, exact suffix and equality immediately after backfill and after any number of late actions. The comparison certificate uses `comparison_sound` and makes only a final-state claim.
+
+## A late removal after re-inclusion
+
+A transaction emits a log in block 3. A fork replaces that block, and the same transaction lands in block 4. A delayed removal for block 3 then arrives. Deleting by transaction hash would erase the new log. Replay the [original branch](examples/before-revert.json) and the [Ganache fork](examples/fork-replay.json) to check recovery of the **ordered log index** against a supplied canonical window.
 
 ## Recording contract
 

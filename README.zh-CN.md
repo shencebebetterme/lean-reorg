@@ -1,8 +1,10 @@
 # Lean Reorg
 
-[English](README.md) · [Lean 项目黄页](https://github.com/shencebebetterme/lean-portfolio) · [Apache-2.0](LICENSE)
+[English](README.md) · [LeanFactory](https://github.com/shencebebetterme/LeanFactory/blob/main/README.zh-CN.md) · [Apache-2.0](LICENSE)
 
-一笔交易先在第 3 块发出日志。分叉替换该块后，同一笔交易又在第 4 块入链。这时第 3 块的移除通知迟到了。如果按交易哈希删除，就会误删新日志。重放[回退前记录](examples/before-revert.json)与 [Ganache 分叉记录](examples/fork-replay.json)，可以核对**有序日志索引**能否恢复成给定规范链区间的全量重建结果。
+核验以太坊索引器在分叉和断线恢复时如何处理新增、移除和重复日志。给定可信规范链窗口、保留前缀和完整有序的补扫记录，Lean 证明增量恢复得到的有序索引与全量重建一致。
+
+[复验命令与证明](https://github.com/shencebebetterme/LeanFactory/blob/main/PROJECTS.md#lean-reorg)
 
 ## 离线验证
 
@@ -55,6 +57,10 @@ Lean 内核用 `decide +kernel` 在解码后的链 ID、区块和操作上复验
 3. 再往后的每个操作只能添加或补扫已知日志，或移除不存在的日志。旧分支的迟到移除符合这一条件，即使同一交易已在新分支上重新入链。
 
 `recovery_sound` 使用 [recovery_after_outage](Reorg/Model.lean) 和迟到通知不变性，推出 `Stages` 以及最终相等。严格模式的判定条件不比较最终重放与全量答案。`Stages` 给出回滚后保留的索引、准确的补扫后缀，并证明补扫刚结束时及收到任意多条后续通知时，索引都等于全量重建。直接比较模式的证书使用 `comparison_sound`，只对最终状态作出结论。
+
+## 交易重新入块后才收到旧日志的移除通知
+
+一笔交易先在第 3 块发出日志。分叉替换该块后，同一笔交易又在第 4 块入链。这时第 3 块的移除通知迟到了。如果按交易哈希删除，就会误删新日志。重放[回退前记录](examples/before-revert.json)与 [Ganache 分叉记录](examples/fork-replay.json)，可以核对**有序日志索引**能否恢复成给定规范链区间的全量重建结果。
 
 ## 记录格式
 
