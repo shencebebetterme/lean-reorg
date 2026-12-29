@@ -1,0 +1,13 @@
+name = "lean-reorg"
+version = "0.1.0"
+defaultTargets = ["Reorg", "reorg"]
+
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "Reorg"
+
+[[lean_exe]]
+name = "reorg"
+root = "Main"
