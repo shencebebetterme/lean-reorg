@@ -1,14 +1,35 @@
 # Lean Reorg
 
-[English](README.md) · [LeanFactory](https://github.com/shencebebetterme/LeanFactory/blob/main/README.zh-CN.md) · [Apache-2.0](LICENSE)
+重放以太坊分叉和断线重连，把恢复后的日志索引与给定规范链的全量重建结果逐条比较。
 
-核验以太坊索引器在分叉和断线恢复时如何处理新增、移除和重复日志。给定可信规范链窗口、保留前缀和完整有序的补扫记录，Lean 证明增量恢复得到的有序索引与全量重建一致。给定完整交易收据，[区间检查器](#用交易收据核验区间扫描)还可证明指定过滤条件下的补扫完整性。
+[English](README.md) · [收据核验](#用交易收据核验区间扫描) · [分叉重放](#离线验证) · [LeanFactory](https://github.com/shencebebetterme/LeanFactory/blob/main/README.zh-CN.md)
 
-[复验命令与证明](https://github.com/shencebebetterme/LeanFactory/blob/main/PROJECTS.md#lean-reorg)
+> **同样三条日志，Ganache 的交易收据编号为 0–2，`eth_getLogs` 返回的编号却是 3–5。**
+
+第 5 块的两笔交易各产生三条日志。按 `(blockHash, logIndex)` 给收据日志建索引，三个键都会重复。更新补扫检查点前，先用同样的条件过滤逐笔收据中的日志，再与区间查询结果核对。
+
+用 Elan 安装 [Lean 4.35.0](lean-toolchain)，准备 Python 3.10 及以上版本。在仓库根目录离线运行，只需 Python 标准库。
+
+```sh
+lake build
+python3 -S scripts/receipts.py examples/receipt-window.json
+
+# 反例，预期退出码 1
+python3 -S scripts/receipts.py examples/receipt-collision.json
+```
+
+| Ganache 记录 | 收据命中数 / 查询返回数 | 退出码 | 关键 JSON 字段 |
+| --- | ---: | ---: | --- |
+| [第 4–7 块，带过滤条件](examples/receipt-window.json) | 4 / 4 | 0 | `receiptLogs=9`、`valid=true` |
+| [第 5 块，两笔交易](examples/receipt-collision.json) | 6 / 6 | 1 | `reason=receipt_log_index`、`firstDifference=3` |
+
+第二笔交易的收据又从 0 开始编号。[整块序号检查](Reorg/ReceiptModel.lean#L148)在第四条日志处发现冲突，`detail` 中显示 `receiptLogIndex=0`、`expectedLogIndex=3`。应保留两份响应，查清差异后再为该块建立索引。
+
+以上命令只输出判定。[签发并复验证书](#用交易收据核验区间扫描)可进一步核对基于给定区块和收据的 [Lean 证明](Reorg/Receipts.lean#L147)。
 
 ## 离线验证
 
-使用 Elan 安装 [Lean 4.35.0](lean-toolchain)。其余依赖为 Python 3.10+ 标准库，运行测试脚本还需要 Bash。
+索引器在分叉后重连时，可以对照给定的规范链窗口，重放新增、移除和重复投递的日志。严格模式证明回滚并完整有序地补扫后，恢复出的索引与全量重建一致。运行测试脚本还需要 Bash。
 
 ```sh
 lake build
@@ -38,6 +59,8 @@ lake build
 
 ## 将证书与原始文件绑定
 
+可参考 [LeanFactory 复验指南](https://github.com/shencebebetterme/LeanFactory/blob/main/PROJECTS.md#lean-reorg)，或在 `lake build` 后直接核对分叉记录。
+
 ```sh
 d=$(mktemp -d)
 .lake/build/bin/reorg --require-recovery --certificate "$d/Fork.lean" examples/fork-replay.json
@@ -61,6 +84,18 @@ Lean 内核用 `decide +kernel` 在解码后的链 ID、区块和操作上复验
 ## 交易重新入块后才收到旧日志的移除通知
 
 一笔交易先在第 3 块发出日志。分叉替换该块后，同一笔交易又在第 4 块入链。这时第 3 块的移除通知迟到了。如果按交易哈希删除，就会误删新日志。重放[回退前记录](examples/before-revert.json)与 [Ganache 分叉记录](examples/fork-replay.json)，可以核对**有序日志索引**能否恢复成给定规范链区间的全量重建结果。
+
+下图取自[重放记录](examples/fork-replay.json)，只列交易哈希前缀。
+迟到的移除通知指向旧分支的第 3 块，索引应保留新分支第 4 块的记录。
+
+```mermaid
+flowchart TD
+    B["块 2"] --> O["旧块 3 · 0xeb47a294"]
+    O --> P["旧块 4 · 0xf185b077"]
+    B --> N["新块 3 · 空块"]
+    N --> R["新块 4 · 0xeb47a294"]
+    R --> S["新块 5 · 0xa30b4f87"]
+```
 
 ## 记录格式
 
@@ -86,7 +121,7 @@ npm ci --ignore-scripts --no-audit
 
 ## 用交易收据核验区间扫描
 
-**在收据窗口模型下达到 L5。** 条数相同的两份结果也会产生冲突。[本地 Ganache 7.9.2 实测](examples/receipt-collision.json)中，第 5 块有两笔交易，各产生三条日志。第二笔收据给出的序号是 0、1、2，`eth_getLogs` 对同样三条日志返回 3、4、5。此模型要求过滤前的序号在整块内连续，因此在位置 3 拒绝，保留两份原始 RPC 结果。
+**在收据窗口模型下达到 L5。** 用开头两份本地 Ganache 7.9.2 实测记录，分别签发一致与冲突的证书。检查器要求**过滤前**的日志序号在整块内连续。过滤后的结果可以只含序号 0 和 2，跳过 1。
 
 ```sh
 lake build
@@ -114,7 +149,7 @@ python3 -S scripts/receipts.py examples/receipt-collision.json --verify "$d/Faul
 
 [可靠性证明](Reorg/Receipts.lean)由这些条件推出有序扫描恰好等于过滤后的收据全量重建。如果仍有遗漏，把漏项加入无重复的扫描结果就会得到一个比全集还大的子集。对**任意**回滚前索引，回滚再扫描的结果都等于保留前缀加重建区间。中途的操作只涉及分叉区间时，结论在收到任意多条满足稳定条件的迟到通知后仍成立。回滚会清除起始高度及以上全部日志，因此扫描应覆盖到目标链尖。
 
-反向定理 `audit_complete` 让内核能在检查失败时否定同一份规范。[测试](tests/receipt_certificates.py)还只删除了一笔执行回退交易的无日志收据。扫描和重建索引均不变，但交易槽位已无法完整覆盖。
+对序号冲突样例，[`audit_rejected`](Reorg/Receipts.lean#L270) 通过反向定理 `audit_complete` 证明 `ReceiptReplay.inconsistent`。两边虽各有六条日志，给定窗口仍不满足完整规范。[测试](tests/receipt_certificates.py)还只删除了一笔执行回退交易的无日志收据。扫描和重建索引均不变，但交易槽位已无法完整覆盖。
 
 ### 记录和复验边界
 
@@ -142,3 +177,5 @@ python3 -S tests/receipt_windows.py --ganache
 在相邻目录的 [lean-wallet-calls](https://github.com/shencebebetterme/lean-wallet-calls) 与 [lean-agent-payments](https://github.com/shencebebetterme/lean-agent-payments) 分别运行 `lake build`，再在本仓库运行 `python3 scripts/bridge.py`。脚本核对两个分支，将新旧两次入链分别放入合成钱包和 x402 记录。两次均有 `walletConfirmed=true`、`canDeliver=true`，但与恢复后的完整日志对照，旧分支 `canonicalLog=false`，新分支为 `true`。不涉及实际资金。
 
 有深度限制的 JSON 解析器和十六进制辅助函数改编自 Apache-2.0 项目 [lean-wallet-calls](https://github.com/shencebebetterme/lean-wallet-calls/tree/5921a26eb3374214fce9998dd92a405fdb7ea1fa/Wallet)。
+
+[Apache-2.0](LICENSE)

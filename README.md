@@ -1,14 +1,35 @@
 # Lean Reorg
 
-[简体中文](README.zh-CN.md) · [LeanFactory](https://github.com/shencebebetterme/LeanFactory) · [Apache-2.0](LICENSE)
+Replay Ethereum forks and reconnects, then compare the recovered log index with a rebuild from the supplied canonical chain.
 
-Verify how an Ethereum indexer handles added, removed and repeated logs across forks and reconnects. Lean proves that recovery produces the same ordered index as a full rebuild given a trusted canonical window, a retained prefix and a complete ordered backfill. With complete transaction receipts, the [range checker](#check-a-range-against-transaction-receipts) derives backfill completeness for a chosen filter.
+[简体中文](README.zh-CN.md) · [Receipt checks](#check-a-range-against-transaction-receipts) · [Fork replay](#offline-check) · [LeanFactory](https://github.com/shencebebetterme/LeanFactory)
 
-[Replay a proof](https://github.com/shencebebetterme/LeanFactory/blob/main/PROJECTS.md#lean-reorg)
+> **The same three logs had indices 0–2 in a Ganache receipt and 3–5 in `eth_getLogs`.**
+
+In block 5, two transactions emitted three logs each. Indexing their receipts by `(blockHash, logIndex)` would reuse all three keys. Before advancing a backfill checkpoint, compare the range query with the filtered logs from every receipt.
+
+Run offline from the repository root with [Lean 4.35.0](lean-toolchain) installed via Elan and Python 3.10+ (standard library only).
+
+```sh
+lake build
+python3 -S scripts/receipts.py examples/receipt-window.json
+
+# Counterexample, expected exit 1
+python3 -S scripts/receipts.py examples/receipt-collision.json
+```
+
+| Ganache recording | Receipt matches / query results | Exit | Key JSON fields |
+| --- | ---: | ---: | --- |
+| [Filtered range, blocks 4–7](examples/receipt-window.json) | 4 / 4 | 0 | `receiptLogs=9`, `valid=true` |
+| [Two transactions in block 5](examples/receipt-collision.json) | 6 / 6 | 1 | `reason=receipt_log_index`, `firstDifference=3` |
+
+The second receipt restarts at zero. For the fourth log, the [block-wide index check](Reorg/ReceiptModel.lean#L148) reports `receiptLogIndex=0` and `expectedLogIndex=3` under `detail`. Keep both responses and resolve the discrepancy before indexing the block.
+
+These commands report a verdict. [Issue and replay a certificate](#check-a-range-against-transaction-receipts) to check the [Lean proof](Reorg/Receipts.lean#L147) against the supplied blocks and receipts.
 
 ## Offline check
 
-Use Elan with [Lean 4.35.0](lean-toolchain) and Python 3.10+ with its standard library. The test script also needs Bash.
+For an indexer reconnecting after a fork, replay additions, removals and duplicate deliveries against a supplied canonical window. The strict mode proves that rollback and a complete ordered backfill restore the same index as a full rebuild. The test script also needs Bash.
 
 ```sh
 lake build
@@ -38,6 +59,8 @@ Without a file, read one JSON document per line and return the maximum exit code
 
 ## Bind a certificate to the original bytes
 
+Use the [LeanFactory replay guide](https://github.com/shencebebetterme/LeanFactory/blob/main/PROJECTS.md#lean-reorg) or check the fork recording directly after `lake build`.
+
 ```sh
 d=$(mktemp -d)
 .lake/build/bin/reorg --require-recovery --certificate "$d/Fork.lean" examples/fork-replay.json
@@ -61,6 +84,18 @@ The kernel checks `accepted` via `decide +kernel` over the decoded chain ID, blo
 ## A late removal after re-inclusion
 
 A transaction emits a log in block 3. A fork replaces that block, and the same transaction lands in block 4. A delayed removal for block 3 then arrives. Deleting by transaction hash would erase the new log. Replay the [original branch](examples/before-revert.json) and the [Ganache fork](examples/fork-replay.json) to check recovery of the **ordered log index** against a supplied canonical window.
+
+In the [replay](examples/fork-replay.json), transaction hashes below are abbreviated.
+The late removal names block 3 on the old branch. The index must retain the entry in block 4 on the new branch.
+
+```mermaid
+flowchart TD
+    B["Block 2"] --> O["Old 3 · 0xeb47a294"]
+    O --> P["Old 4 · 0xf185b077"]
+    B --> N["New 3 · empty"]
+    N --> R["New 4 · 0xeb47a294"]
+    R --> S["New 5 · 0xa30b4f87"]
+```
 
 ## Recording contract
 
@@ -86,7 +121,7 @@ The caller trusts canonical selection, filter completeness, the shared chain and
 
 ## Check a range against transaction receipts
 
-**Bounded L5 for the receipt window.** A scan can have the right length and still be wrong. In the [local Ganache 7.9.2 capture](examples/receipt-collision.json), two transactions each emitted three logs in block 5. The second receipt reported indices 0, 1, 2. `eth_getLogs` returned 3, 4, 5 for those same payloads. This profile requires block-global indices before filtering. It rejects the collision at position 3 and preserves both RPC responses.
+**Bounded L5 for the receipt window.** Use the two local Ganache 7.9.2 recordings above to certify agreement or a conflict. The checker requires consecutive log indices across each block **before** filtering. A filtered query can legitimately return indices 0 and 2 while skipping 1.
 
 ```sh
 lake build
@@ -114,7 +149,7 @@ python3 -S scripts/receipts.py examples/receipt-collision.json --verify "$d/Faul
 
 [The soundness proof](Reorg/Receipts.lean) derives exact ordered equality with a filtered receipt rebuild. Any missing match would enlarge a duplicate-free subset beyond the size of that rebuild. Starting from **any** prior index, rollback and scan yield its retained prefix followed by the rebuilt range. This also holds through every prefix of stable late deliveries after intervening actions confined to the fork. The query should extend to the intended tip because rollback discards everything at or above the starting height.
 
-The converse, `audit_complete`, lets the kernel refute the same specification on a failed check. [Tests](tests/receipt_certificates.py) also remove just the reverted transaction’s empty receipt. The scan and rebuilt index remain identical, yet complete slot coverage becomes impossible.
+For the collision, [`audit_rejected`](Reorg/Receipts.lean#L270) uses the converse `audit_complete` to prove `ReceiptReplay.inconsistent`. The supplied window fails the full specification even though both sources contain six logs. [Tests](tests/receipt_certificates.py) also remove just the reverted transaction’s empty receipt. The scan and rebuilt index remain identical, yet complete slot coverage becomes impossible.
 
 ### Recording and replay boundaries
 
@@ -142,3 +177,5 @@ The [differential test](tests/receipt_windows.py) checks the five files byte for
 Build [lean-wallet-calls](https://github.com/shencebebetterme/lean-wallet-calls) and [lean-agent-payments](https://github.com/shencebebetterme/lean-agent-payments) in sibling directories with `lake build`. Run `python3 scripts/bridge.py` to check both branches and insert each inclusion into synthetic wallet and x402 records. Both yield `walletConfirmed=true` and `canDeliver=true`. Comparing the full log against the recovered window gives `canonicalLog=false` for the old inclusion and `true` for the replacement. No funds move.
 
 The bounded JSON parser and hex helpers adapt Apache-2.0 code from [lean-wallet-calls](https://github.com/shencebebetterme/lean-wallet-calls/tree/5921a26eb3374214fce9998dd92a405fdb7ea1fa/Wallet).
+
+[Apache-2.0](LICENSE)
